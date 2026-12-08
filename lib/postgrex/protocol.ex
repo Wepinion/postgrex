@@ -3374,31 +3374,12 @@ defmodule Postgrex.Protocol do
   end
 
 
+  # An ErrorResponse where rows were expected needs no special case: it is not
+  # a DataRow, so Types.decode_rows/4 hands the buffer back and rows_msg/3
+  # decodes it as a message. The caller gets the database's own error and the
+  # connection carries on to ReadyForQuery, as in stock Postgrex.
   defp rows_recv(%{types: types} = s, result_types, rows, buffer) do
-    case buffer do
-      # An ErrorResponse where rows were expected. First seen on Aurora DSQL,
-      # where handing it to Types.decode_rows/4 crashed. It is decoded with the
-      # normal message parser so the caller gets the error the database sent:
-      # its real code, message, constraint and detail.
-      <<?E, _rest::binary>> ->
-        execute_error_recv(s, buffer)
-
-      _ ->
-        decode_rows_with_fallback(s, result_types, rows, buffer, types)
-    end
-  end
-
-  # Reads the whole ErrorResponse (it may still be arriving) and returns the
-  # database's own error. The connection is dropped afterwards, as it has been
-  # since the hook above was added; callers see the true error either way.
-  defp execute_error_recv(s, buffer) do
-    case msg_recv(s, :infinity, buffer) do
-      {:ok, msg_error(fields: fields), buffer} ->
-        {:disconnect, Postgrex.Error.exception(postgres: fields), %{s | buffer: buffer}}
-
-      {:disconnect, _err, _s} = disconnect ->
-        disconnect
-    end
+    decode_rows_with_fallback(s, result_types, rows, buffer, types)
   end
 
   # Helper function to handle normal row decoding with error fallback
@@ -3497,8 +3478,13 @@ defmodule Postgrex.Protocol do
     update_in(s.messages, &[fields | &1])
   end
 
+  # Aurora DSQL can send a CloseComplete while a later step is being read (seen
+  # while waiting for BindComplete on a statement that then fails). It carries
+  # nothing to act on. Like every other clause here it returns the state
+  # itself: returning {:ok, state} left the state wrapped for the rest of the
+  # request, and the first function to pattern match on it crashed.
   defp handle_msg(s, _status, {:msg_close_complete}) do
-    {:ok, s}
+    s
   end
 
   defp disconnect(s, tag, action, reason, buffer) do

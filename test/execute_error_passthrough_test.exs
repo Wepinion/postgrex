@@ -1,9 +1,12 @@
 defmodule ExecuteErrorPassthroughTest do
-  # The rows_recv/4 hook (added for Aurora DSQL) catches an ErrorResponse that
-  # arrives where rows were expected. It must hand the caller the error the
-  # database sent, not a made-up 0A000. Callers decide what to do from the
-  # code: EventStore maps unique_violation to :wrong_expected_version and
-  # Commanded retries on it; Ecto turns it into a constraint error.
+  # An error the database returns at execute time must reach the caller as the
+  # database sent it, and the connection must stay usable afterwards, exactly
+  # as stock Postgrex behaves. Callers decide what to do from the code:
+  # EventStore maps unique_violation to :wrong_expected_version and Commanded
+  # retries on it; Ecto turns it into a constraint error.
+  #
+  # History: a special case added for Aurora DSQL once replaced every such
+  # error with a made-up 0A000 and dropped the connection.
   use ExUnit.Case, async: true
   import Postgrex.TestHelper
   alias Postgrex, as: P
@@ -83,5 +86,27 @@ defmodule ExecuteErrorPassthroughTest do
     assert postgres.code == :feature_not_supported
     assert postgres.pg_code == "0A000"
     assert postgres.message == "multiple ddl statements are not supported"
+  end
+
+  test "the connection stays open after an execute error", context do
+    table = context[:table]
+    [[backend_before]] = query("SELECT pg_backend_pid()", [])
+
+    assert %Postgrex.Error{postgres: %{code: :unique_violation}} =
+             query("INSERT INTO #{table} VALUES ($1, $2, 'second')", [1387, 10])
+
+    assert [[^backend_before]] = query("SELECT pg_backend_pid()", [])
+    assert [[1387, 10, "first"]] = query("SELECT * FROM #{table}", [])
+  end
+
+  @tag prepare: :unnamed
+  test "the connection stays open after an execute error with unnamed prepares", context do
+    table = context[:table]
+    [[backend_before]] = query("SELECT pg_backend_pid()", [])
+
+    assert %Postgrex.Error{postgres: %{code: :not_null_violation}} =
+             query("INSERT INTO #{table} (stream_id, note) VALUES ($1, 'x')", [1])
+
+    assert [[^backend_before]] = query("SELECT pg_backend_pid()", [])
   end
 end
