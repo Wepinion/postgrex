@@ -3375,31 +3375,29 @@ defmodule Postgrex.Protocol do
 
 
   defp rows_recv(%{types: types} = s, result_types, rows, buffer) do
-    # Database compatibility (originally added for Aurora DSQL): Check for error messages before decoding rows
     case buffer do
-      # Handle Aurora DSQL error messages (starts with 0x45 = 'E')
-      <<69, _length::32, _rest::binary>> = error_buffer ->
-        case parse_aurora_dsql_error(error_buffer) do
-          {:ok, error_msg} ->
-            # Create proper Postgrex error and disconnect using the correct pattern
-            error = %Postgrex.Error{
-              message: error_msg,
-              postgres: %{
-                severity: "ERROR",
-                code: :feature_not_supported, pg_code: "0A000",
-                message: error_msg
-              }
-            }
-            # Use the simpler disconnect pattern that works
-            {:disconnect, error, %{s | buffer: error_buffer}}
-          {:error, _} ->
-            # If we can't parse the error, fall back to normal processing
-            decode_rows_with_fallback(s, result_types, rows, buffer, types)
-        end
-      
-      # Normal case: not an error message
+      # An ErrorResponse where rows were expected. First seen on Aurora DSQL,
+      # where handing it to Types.decode_rows/4 crashed. It is decoded with the
+      # normal message parser so the caller gets the error the database sent:
+      # its real code, message, constraint and detail.
+      <<?E, _rest::binary>> ->
+        execute_error_recv(s, buffer)
+
       _ ->
         decode_rows_with_fallback(s, result_types, rows, buffer, types)
+    end
+  end
+
+  # Reads the whole ErrorResponse (it may still be arriving) and returns the
+  # database's own error. The connection is dropped afterwards, as it has been
+  # since the hook above was added; callers see the true error either way.
+  defp execute_error_recv(s, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_error(fields: fields), buffer} ->
+        {:disconnect, Postgrex.Error.exception(postgres: fields), %{s | buffer: buffer}}
+
+      {:disconnect, _err, _s} = disconnect ->
+        disconnect
     end
   end
 
@@ -3421,25 +3419,6 @@ defmodule Postgrex.Protocol do
         # Use the simpler disconnect pattern that works
         {:disconnect, error, %{s | buffer: buffer}}
     end
-  end
-
-  # Parse Aurora DSQL error messages
-  defp parse_aurora_dsql_error(<<69, _length::32, rest::binary>>) do
-    case rest do
-      # Look for common Aurora DSQL error patterns
-      <<"SERROR", 0, "VERROR", 0, "C0A000", 0, "M", message::binary>> ->
-        # Extract the error message
-        case :binary.split(message, <<0>>, [:global]) do
-          [error_text | _] -> {:ok, "Database error: #{error_text}"}
-          [] -> {:ok, "Database error: Unknown error"}
-        end
-      
-      # Handle other error formats
-      _ ->
-        {:ok, "Database protocol error: unsupported operation"}
-    end
-  rescue
-    _ -> {:error, :parse_failed}
   end
 
   defp rows_recv(%{sock: {mod, sock}} = s, result_types, rows, buffer, more) do
