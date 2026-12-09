@@ -3007,50 +3007,6 @@ defmodule Postgrex.Protocol do
     end
   end
 
-  # Aurora DSQL compatibility: Comprehensive logging for all wrapped states
-  defp recv_ready(wrapped_state, status, buffer) when tuple_size(wrapped_state) > 0 and elem(wrapped_state, 0) == :ok do
-    IO.puts("\n🔍 AURORA DSQL PROTOCOL DEBUG - recv_ready wrapped state:")
-    IO.puts("  Wrapped state type: #{inspect(wrapped_state |> elem(1) |> Map.get(:transactions))}")
-    IO.puts("  Status param: #{inspect(status)}")
-    IO.puts("  Buffer (first 50 bytes): #{inspect(binary_part(buffer, 0, min(byte_size(buffer), 50)))}")
-    IO.puts("  Full wrapped structure: #{inspect(wrapped_state, limit: 200, pretty: true)}")
-    
-    # Extract the actual state and retry
-    case wrapped_state do
-      {:ok, s} when is_map(s) ->
-        IO.puts("  → Unwrapping and retrying with clean state...")
-        recv_ready(s, status, buffer)
-      _ ->
-        IO.puts("  → Unknown wrapped format, passing through...")
-        # This will fail but with better diagnostics
-        {:error, {:aurora_dsql_wrapped_state, wrapped_state}}
-    end
-  end
-  
-  defp recv_ready({:ok, %{transactions: :naive} = s}, status, buffer) do
-    # Explicitly handle the naive transaction case with unwrapped state
-    case msg_recv(s, :infinity, buffer) do
-      {:ok, msg_ready(status: postgres), buffer} ->
-        {:ok, %{s | postgres: postgres, buffer: buffer}}
-
-      {:ok, msg_error(fields: fields), buffer} ->
-        err = Postgrex.Error.exception(postgres: fields)
-        {:disconnect, err, %{s | buffer: buffer}}
-
-      {:ok, msg, buffer} ->
-        s = handle_msg(s, status, msg)
-        recv_ready(s, status, buffer)
-
-      {:disconnect, _, _} = dis ->
-        dis
-    end
-  end
-  
-  defp recv_ready({:ok, %{transactions: :strict} = s}, status, buffer) do
-    # Handle strict transactions with unwrapped state
-    recv_strict_ready(s, status, s.postgres, buffer)
-  end
-
   defp recv_ready(%{transactions: :naive} = s, status, buffer) do
     case msg_recv(s, :infinity, buffer) do
       {:ok, msg_ready(status: postgres), buffer} ->
@@ -3309,24 +3265,6 @@ defmodule Postgrex.Protocol do
     end
   end
 
-  # Aurora DSQL defensive clause: Log and handle all wrapped states
-  defp msg_recv(wrapped, timeout, buffer, more) when tuple_size(wrapped) > 0 and elem(wrapped, 0) == :ok do
-    IO.puts("\n🔍 AURORA DSQL PROTOCOL DEBUG - msg_recv/4 wrapped state:")
-    IO.puts("  Timeout: #{inspect(timeout)}")
-    IO.puts("  Buffer size: #{byte_size(buffer)} bytes")
-    IO.puts("  More bytes needed: #{more}")
-    IO.puts("  Wrapped input: #{inspect(wrapped, limit: 100)}")
-    
-    case wrapped do
-      {:ok, s} when is_map(s) ->
-        IO.puts("  → Unwrapping state and continuing...")
-        msg_recv(s, timeout, buffer, more)
-      _ ->
-        IO.puts("  → Unexpected wrapped format!")
-        {:error, {:aurora_dsql_wrapped_msg_recv, wrapped}}
-    end
-  end
-  
   defp msg_recv(s, timeout, buffer) do
     case msg_decode(buffer) do
       {:ok, _, _} = ok -> ok
@@ -3373,32 +3311,13 @@ defmodule Postgrex.Protocol do
     end
   end
 
-
-  # An ErrorResponse where rows were expected needs no special case: it is not
-  # a DataRow, so Types.decode_rows/4 hands the buffer back and rows_msg/3
-  # decodes it as a message. The caller gets the database's own error and the
-  # connection carries on to ReadyForQuery, as in stock Postgrex.
   defp rows_recv(%{types: types} = s, result_types, rows, buffer) do
-    decode_rows_with_fallback(s, result_types, rows, buffer, types)
-  end
-
-  # Helper function to handle normal row decoding with error fallback
-  defp decode_rows_with_fallback(s, result_types, rows, buffer, types) do
     case Types.decode_rows(buffer, result_types, rows, types) do
       {:ok, rows, buffer} ->
         rows_msg(s, rows, buffer)
 
       {:more, buffer, rows, more} ->
         rows_recv(s, result_types, rows, buffer, more)
-        
-      # Database compatibility (originally added for Aurora DSQL): Handle unexpected decode errors
-      {:error, reason} ->
-        error = %Postgrex.Error{
-          message: "Database decode error: #{inspect(reason)}",
-          postgres: %{severity: "ERROR", code: :internal_error, pg_code: "XX000"}
-        }
-        # Use the simpler disconnect pattern that works
-        {:disconnect, error, %{s | buffer: buffer}}
     end
   end
 
