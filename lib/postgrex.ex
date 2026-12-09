@@ -23,7 +23,7 @@ defmodule Postgrex do
   you need to start a separate (notifications) connection.
   """
 
-  alias Postgrex.Query
+  alias Postgrex.{Query, TextQuery}
 
   @typedoc """
   A connection process name, pid or reference.
@@ -48,6 +48,8 @@ defmodule Postgrex do
           | {:handshake_timeout, timeout}
           | {:ping_timeout, timeout}
           | {:ssl, boolean | [:ssl.tls_client_option()]}
+          | {:ssl_negotiation, :postgres | :direct}
+          | {:channel_binding, :prefer | :require | :disable}
           | {:socket_options, [:gen_tcp.connect_option()]}
           | {:prepare, :named | :unnamed}
           | {:transactions, :strict | :naive}
@@ -62,6 +64,12 @@ defmodule Postgrex do
   @type execute_option ::
           {:decode_mapper, (list -> term)}
           | option
+
+  @type query_option ::
+          {:cache_statement, String.t()}
+          | {:query_type, :binary | :text}
+          | {:comment, String.t()}
+          | execute_option
 
   @max_rows 500
   @timeout 15_000
@@ -119,10 +127,22 @@ defmodule Postgrex do
     * `:idle_interval` - Ping connections after a period of inactivity in milliseconds.
       Defaults to 1000ms;
 
-    * `:ssl` - Enables SSL. Setting it to `true` enables SSL without server certificate verification,
-      which emits a warning. Instead, prefer to set it to a keyword list, with either
-      `:cacerts` or `:cacertfile` set to a CA trust store, to enable server certificate
-      verification. Defaults to `false`;
+    * `:ssl` - Enables SSL. Set to:
+       - false (default): no SSL.
+       - true: enable SSL with secure defaults, including peer certificate verification and hostname checking.
+       - keyword list of `t::ssl.tls_client_option()/0` values: enable SSL and merge your options on top of secure defaults.
+
+    * `:ssl_negotiation` - Controls how SSL encryption is negotiated with the server. Requires `:ssl`
+      to be set. Set to:
+       - `:postgres` (default): the client first asks the server if SSL is supported.
+       - `:direct`: the client starts the SSL handshake directly after establishing the TCP connection.
+         This requires one fewer round trip. Requires PostgreSQL 17 or later.
+
+    * `:channel_binding` - Controls the use of SCRAM channel binding (`SCRAM-SHA-256-PLUS`).
+      Only applies to SSL connections against servers using SCRAM authentication. Set to:
+       - `:prefer` (default): use channel binding when the server supports it.
+       - `:require`: refuse to connect unless channel binding is used.
+       - `:disable`: never use channel binding.
 
     * `:socket_options` - Options to be given to the underlying socket
       (applies to both TCP and UNIX sockets);
@@ -252,12 +272,18 @@ defmodule Postgrex do
   end
 
   @doc """
-  Runs an (extended) query and returns the result as `{:ok, %Postgrex.Result{}}`
-  or `{:error, %Postgrex.Error{}}` if there was a database error. Parameters can
-  be set in the query as `$1` embedded in the query string. Parameters are given
-  as a list of elixir values. See the README for information on how Postgrex
-  encodes and decodes Elixir values by default. See `Postgrex.Result` for the
-  result data.
+  Runs a query and returns the result as `{:ok, %Postgrex.Result{}}` or
+  `{:error, %Postgrex.Error{}}` if there was a database error.
+
+  Queries can be run using both the extended query protocol (binary format)
+  or the simple query protocol (text format). This can be controlled using
+  the `:query_type` option.
+
+  If using the extended query protocol, parameters can be set as `$1` embedded
+  in the query string and results are encoded and decoded according to the
+  [data representation chart](readme.html#data-representation). If using the
+  simple query protocol, queries cannot be parameterized and results are encoded
+  and decoded in text format. See `Postgrex.Result` for the result data.
 
   This function may still raise an exception if there is an issue with types
   (`ArgumentError`), connection (`DBConnection.ConnectionError`), ownership
@@ -272,6 +298,12 @@ defmodule Postgrex do
     * `:mode` - set to `:savepoint` to use a savepoint to rollback to before the
     query on error, otherwise set to `:transaction` (default: `:transaction`);
     * `:cache_statement` - Caches the query with the given name
+    * `:query_type` - Either `:binary` or `:text`. If `:binary` then the
+      extended query protocol is used. If `:text` then the simple protocol
+      is used. Defaults to `:binary`.
+    * `:comment` - When a binary string is provided, appends the given text to the
+      query wrapped in a `/* ... */` SQL comment. The comment cannot contain null
+      bytes or the sequence `*/`. Note it is not supported with `:cache_statement`.
 
   ## Examples
 
@@ -287,9 +319,25 @@ defmodule Postgrex do
 
       Postgrex.query(conn, "COPY posts TO STDOUT", [])
   """
-  @spec query(conn, iodata, list, [execute_option]) ::
+  @spec query(conn, iodata, list, [query_option]) ::
           {:ok, Postgrex.Result.t()} | {:error, Exception.t()}
   def query(conn, statement, params \\ [], opts \\ []) when is_list(params) and is_list(opts) do
+    query_type = Keyword.get(opts, :query_type, :binary)
+
+    case query_type do
+      :binary ->
+        binary_query(conn, statement, params, opts)
+
+      :text ->
+        text_query(conn, statement, params, opts)
+
+      _ ->
+        raise ArgumentError,
+              "allowed query types are `:binary` and `:text`, got: #{inspect(query_type)}"
+    end
+  end
+
+  defp binary_query(conn, statement, params, opts) do
     name = Keyword.get(opts, :cache_statement)
 
     if comment_not_present!(opts) && name do
@@ -312,6 +360,15 @@ defmodule Postgrex do
       end
     else
       query_prepare_execute(conn, %Query{name: "", statement: statement}, params, opts)
+    end
+  end
+
+  defp text_query(conn, statement, params, opts) do
+    query = %TextQuery{statement: statement}
+
+    case DBConnection.execute(conn, query, params, opts) do
+      {:ok, _, result} -> {:ok, result}
+      {:error, _} = error -> error
     end
   end
 
@@ -340,7 +397,7 @@ defmodule Postgrex do
   Runs an (extended) query and returns the result or raises `Postgrex.Error` if
   there was an error. See `query/3`.
   """
-  @spec query!(conn, iodata, list, [execute_option]) :: Postgrex.Result.t()
+  @spec query!(conn, iodata, list, [query_option]) :: Postgrex.Result.t()
   def query!(conn, statement, params \\ [], opts \\ []) when is_list(params) and is_list(opts) do
     case query(conn, statement, params, opts) do
       {:ok, result} -> result
@@ -371,12 +428,15 @@ defmodule Postgrex do
     * `:timeout` - Prepare request timeout (default: `#{@timeout}`);
     * `:mode` - set to `:savepoint` to use a savepoint to rollback to before the
     prepare on error, otherwise set to `:transaction` (default: `:transaction`);
+    * `:comment` - When a binary string is provided, appends the given text to the
+      query wrapped in a `/* ... */` SQL comment. The comment cannot contain null
+      bytes or the sequence `*/`.
 
   ## Examples
 
       Postgrex.prepare(conn, "", "CREATE TABLE posts (id serial, title text)")
   """
-  @spec prepare(conn, iodata, iodata, [option]) ::
+  @spec prepare(conn, iodata, iodata, [option | {:comment, String.t()}]) ::
           {:ok, Postgrex.Query.t()} | {:error, Exception.t()}
   def prepare(conn, name, statement, opts \\ []) do
     query = %Query{name: name, statement: statement}
@@ -388,7 +448,7 @@ defmodule Postgrex do
   Prepares an (extended) query and returns the prepared query or raises
   `Postgrex.Error` if there was an error. See `prepare/4`.
   """
-  @spec prepare!(conn, iodata, iodata, [option]) :: Postgrex.Query.t()
+  @spec prepare!(conn, iodata, iodata, [option | {:comment, String.t()}]) :: Postgrex.Query.t()
   def prepare!(conn, name, statement, opts \\ []) do
     opts = Keyword.put(opts, :postgrex_prepare, comment_not_present!(opts))
     DBConnection.prepare!(conn, %Query{name: name, statement: statement}, opts)
@@ -418,13 +478,16 @@ defmodule Postgrex do
     decoding, (default: `fn x -> x end`);
     * `:mode` - set to `:savepoint` to use a savepoint to rollback to before the
     execute on error, otherwise set to `:transaction` (default: `:transaction`);
+    * `:comment` - When a binary string is provided, appends the given text to the
+      query wrapped in a `/* ... */` SQL comment. The comment cannot contain null
+      bytes or the sequence `*/`.
 
   ## Examples
 
       Postgrex.prepare_execute(conn, "", "SELECT id FROM posts WHERE title like $1", ["%my%"])
 
   """
-  @spec prepare_execute(conn, iodata, iodata, list, [execute_option]) ::
+  @spec prepare_execute(conn, iodata, iodata, list, [execute_option | {:comment, String.t()}]) ::
           {:ok, Postgrex.Query.t(), Postgrex.Result.t()} | {:error, Postgrex.Error.t()}
   def prepare_execute(conn, name, statement, params, opts \\ []) when is_list(params) do
     query = %Query{name: name, statement: statement}
@@ -436,7 +499,7 @@ defmodule Postgrex do
   Prepares and runs a query and returns the result or raises
   `Postgrex.Error` if there was an error. See `prepare_execute/5`.
   """
-  @spec prepare_execute!(conn, iodata, iodata, list, [execute_option]) ::
+  @spec prepare_execute!(conn, iodata, iodata, list, [execute_option | {:comment, String.t()}]) ::
           {Postgrex.Query.t(), Postgrex.Result.t()}
   def prepare_execute!(conn, name, statement, params, opts \\ []) when is_list(params) do
     query = %Query{name: name, statement: statement}
@@ -655,6 +718,7 @@ defmodule Postgrex do
           Postgrex.Stream.t()
         when option: execute_option | {:max_rows, pos_integer}
   def stream(%DBConnection{} = conn, query, params, options \\ []) do
+    comment_not_present!(options)
     options = Keyword.put_new(options, :max_rows, @max_rows)
     %Postgrex.Stream{conn: conn, query: query, params: params, options: options}
   end

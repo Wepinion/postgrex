@@ -4,7 +4,10 @@ defmodule QueryTest do
   import ExUnit.CaptureLog
   alias Postgrex, as: P
 
-  Postgrex.Types.define(Postgrex.ElixirDurationTypes, [], interval_decode_type: Duration)
+  Postgrex.Types.define(Postgrex.ElixirDurationTypes, [],
+    interval_decode_type: Duration,
+    allow_infinite_intervals: true
+  )
 
   setup context do
     opts = [
@@ -81,6 +84,54 @@ defmodule QueryTest do
     assert [[^uuid]] = query("SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", [])
   end
 
+  @tag min_pg_version: "11.0"
+  test "decode composite domain", context do
+    assert [[{"a", 1}]] = query("SELECT '(a, 1)'::composite_domain", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode composite array domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT ARRAY['(a, 1)']::composite_array_domain", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode array of composite array domain", context do
+    assert [[[[{"a", 1}]]]] =
+             query(
+               "SELECT ARRAY[ARRAY['(a, 1)']::composite_array_domain]::composite_array_domain[]",
+               []
+             )
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode array of composite domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT ARRAY['(a, 1)']::composite_domain[]", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode nested composite domain", context do
+    assert [[{"a", 1}]] = query("SELECT '(a, 1)'::nested_composite_domain", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode array of nested composite domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT ARRAY['(a, 1)']::nested_composite_domain[]", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode nested composite array domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT ARRAY['(a, 1)']::nested_composite_array_domain", [])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "decode array of nested composite array domain", context do
+    assert [[[[{"a", 1}]]]] =
+             query(
+               "SELECT ARRAY[ARRAY['(a, 1)']::nested_composite_array_domain]::nested_composite_array_domain[]",
+               []
+             )
+  end
+
   test "decode arrays", context do
     assert [[[]]] = query("SELECT ARRAY[]::integer[]", [])
     assert [[[1]]] = query("SELECT ARRAY[1]", [])
@@ -118,6 +169,52 @@ defmodule QueryTest do
     assert [[^points_string]] = query("SELECT $1::points_domain::text", [points])
   end
 
+  @tag min_pg_version: "11.0"
+  test "encode composite domain", context do
+    assert [[{"a", 1}]] = query("SELECT $1::composite_domain", [{"a", 1}])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode composite array domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT $1::composite_array_domain", [[{"a", 1}]])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode array of composite array domain", context do
+    nrow = 3
+    ncol = 2
+    params = Enum.map(1..nrow, fn _ -> Enum.map(1..ncol, fn _ -> {"a", 1} end) end)
+    assert [[^params]] = query("SELECT $1::composite_array_domain[]", [params])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode array of composite domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT $1::composite_domain[]", [[{"a", 1}]])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode nested composite domain", context do
+    assert [[{"a", 1}]] = query("SELECT $1::nested_composite_domain", [{"a", 1}])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode array of nested composite domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT $1::nested_composite_domain[]", [[{"a", 1}]])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode nested composite array domain", context do
+    assert [[[{"a", 1}]]] = query("SELECT $1::nested_composite_array_domain", [[{"a", 1}]])
+  end
+
+  @tag min_pg_version: "11.0"
+  test "encode array of nested composite array domain", context do
+    nrow = 3
+    ncol = 2
+    params = Enum.map(1..nrow, fn _ -> Enum.map(1..ncol, fn _ -> {"a", 1} end) end)
+    assert [[^params]] = query("SELECT $1::nested_composite_array_domain[]", [params])
+  end
+
   test "decode interval", context do
     assert [[%Postgrex.Interval{months: 0, days: 0, secs: 0, microsecs: 0}]] =
              query("SELECT interval '0'", [])
@@ -139,6 +236,29 @@ defmodule QueryTest do
 
     assert [[%Postgrex.Interval{months: 0, days: 0, secs: 10, microsecs: 240_000}]] =
              query("SELECT interval '10240000 microseconds'", [])
+  end
+
+  @tag min_pg_version: "17.0"
+  test "decode infinite interval" do
+    opts = [database: "postgrex_test", backoff_type: :stop, types: Postgrex.ElixirDurationTypes]
+    {:ok, pid} = P.start_link(opts)
+
+    assert P.query!(pid, "SELECT 'infinity'::interval", []).rows == [[:inf]]
+    assert P.query!(pid, "SELECT '-infinity'::interval", []).rows == [[:"-inf"]]
+  end
+
+  @tag min_pg_version: "17.0"
+  test "decode infinite interval raise when option not specified" do
+    opts = [database: "postgrex_test", backoff_type: :stop]
+    {:ok, pid} = P.start_link(opts)
+
+    assert_raise ArgumentError, ~r/got "infinity" from PostgreSQL/, fn ->
+      P.query(pid, "SELECT 'infinity'::interval", [])
+    end
+
+    assert_raise ArgumentError, ~r/got "-infinity" from PostgreSQL/, fn ->
+      P.query(pid, "SELECT '-infinity'::interval", [])
+    end
   end
 
   if Version.match?(System.version(), ">= 1.17.0") do
@@ -550,6 +670,12 @@ defmodule QueryTest do
     query("SELECT ARRAY['[2014-1-1,2014-12-31)'::tsrange, '[2014-1-1,2014-12-31)'::tsrange]", [])
   end
 
+  @tag min_pg_version: "9.2"
+  test "decode range over composite type", context do
+    [[%Postgrex.Range{lower: {1, 0, 0}, upper: {2, 0, 0}}]] =
+      query("SELECT version_range('(1,0,0)', '(2,0,0)', '[)')", [])
+  end
+
   @tag min_pg_version: "14.0"
   test "decode multirange", context do
     # empty ranges
@@ -590,7 +716,7 @@ defmodule QueryTest do
                []
              )
 
-    # Contiuous ranges can't be normalized
+    # Continuous ranges can't be normalized
     expected_num_multirange = %Postgrex.Multirange{
       ranges: [
         %Postgrex.Range{
@@ -800,6 +926,22 @@ defmodule QueryTest do
     assert [[{5, 10}]] = query("select $1::tid;", [{5, 10}])
   end
 
+  test "encode enforces bounds on tid", context do
+    # block's range is 0 to 4294967295
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("select $1::tid;", [{4_294_967_295 + 1, 0}]))
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("select $1::tid;", [{0 - 1, 0}]))
+
+    # tuple's range is 0 to 65535
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("select $1::tid;", [{0, 65_535 + 1}]))
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("select $1::tid;", [{0, 0 - 1}]))
+  end
+
   test "encoding oids as binary fails with a helpful error message", context do
     assert_raise ArgumentError,
                  ~r"See https://github.com/elixir-ecto/postgrex#oid-type-encoding",
@@ -875,6 +1017,15 @@ defmodule QueryTest do
       dec = Decimal.new(num)
       assert [[dec]] == query("SELECT $1::numeric", [dec])
     end)
+  end
+
+  test "encode enforces bounds on numeric", context do
+    # the digit count, weight and scale headers must each fit an int16
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("SELECT $1::numeric", [Decimal.new("1E140000")]))
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(query("SELECT $1::numeric", [Decimal.new("1E-140000")]))
   end
 
   test "encode integers and floats as numeric", context do
@@ -1007,6 +1158,68 @@ defmodule QueryTest do
              query("SELECT $1::interval", [
                %Postgrex.Interval{months: 14, days: 40, secs: 10920, microsecs: 1_024_000}
              ])
+  end
+
+  test "encode enforces bounds on interval", context do
+    # months' range is -2147483648 to 2147483647
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [%Postgrex.Interval{months: 2_147_483_647 + 1}])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [%Postgrex.Interval{months: -2_147_483_648 - 1}])
+             )
+
+    # days' range is -2147483648 to 2147483647
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [%Postgrex.Interval{days: 2_147_483_647 + 1}])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [%Postgrex.Interval{days: -2_147_483_648 - 1}])
+             )
+
+    # microseconds' range is -9223372036854775808 to 9223372036854775807
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [
+                 %Postgrex.Interval{microsecs: 9_223_372_036_854_775_807 + 1}
+               ])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::interval", [
+                 %Postgrex.Interval{microsecs: -9_223_372_036_854_775_808 - 1}
+               ])
+             )
+  end
+
+  @tag min_pg_version: "17.0"
+  test "encode infinite interval" do
+    opts = [database: "postgrex_test", backoff_type: :stop, types: Postgrex.ElixirDurationTypes]
+    {:ok, pid} = P.start_link(opts)
+
+    assert P.query!(pid, "SELECT $1::interval", [:inf]).rows == [[:inf]]
+    assert P.query!(pid, "SELECT $1::interval", [:"-inf"]).rows == [[:"-inf"]]
+  end
+
+  @tag min_pg_version: "17.0"
+  test "encode infinite interval raise when option not specified" do
+    opts = [database: "postgrex_test", backoff_type: :stop]
+    {:ok, pid} = P.start_link(opts)
+
+    assert_raise ArgumentError, ~r/got query parameter value of `:inf`/, fn ->
+      P.query(pid, "SELECT $1::interval", [:inf])
+    end
+
+    assert_raise ArgumentError, ~r/got query parameter value of `:"-inf"`/, fn ->
+      P.query(pid, "SELECT $1::interval", [:"-inf"])
+    end
   end
 
   if Version.match?(System.version(), ">= 1.17.0") do
@@ -1263,6 +1476,12 @@ defmodule QueryTest do
   end
 
   @tag min_pg_version: "9.2"
+  test "encode range over composite type", context do
+    [[%Postgrex.Range{lower: {1, 0, 0}, upper: {2, 0, 0}}]] =
+      query("SELECT $1::version_range", [%Postgrex.Range{lower: {1, 0, 0}, upper: {2, 0, 0}}])
+  end
+
+  @tag min_pg_version: "9.2"
   test "encode enforces bounds on integer ranges", context do
     # int4's range is -2147483648 to +2147483647
     assert [[%Postgrex.Range{lower: -2_147_483_648}]] =
@@ -1483,6 +1702,75 @@ defmodule QueryTest do
 
     assert [["08:01:2b:05:07:09"]] =
              query("SELECT $1::macaddr::text", [%Postgrex.MACADDR{address: {8, 1, 43, 5, 7, 9}}])
+  end
+
+  test "encode enforces bounds on inet", context do
+    # IPv4 octet's range is 0 to 255
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [
+                 %Postgrex.INET{address: {255 + 1, 0, 0, 0}, netmask: nil}
+               ])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [%Postgrex.INET{address: {0 - 1, 0, 0, 0}, netmask: nil}])
+             )
+
+    # IPv4 netmask's range is 0 to 32
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [%Postgrex.INET{address: {10, 0, 0, 0}, netmask: 32 + 1}])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [%Postgrex.INET{address: {10, 0, 0, 0}, netmask: 0 - 1}])
+             )
+
+    # IPv6 group's range is 0 to 65535
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [
+                 %Postgrex.INET{address: {65_535 + 1, 0, 0, 0, 0, 0, 0, 0}, netmask: nil}
+               ])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [
+                 %Postgrex.INET{address: {0 - 1, 0, 0, 0, 0, 0, 0, 0}, netmask: nil}
+               ])
+             )
+
+    # IPv6 netmask's range is 0 to 128
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [
+                 %Postgrex.INET{address: {1, 0, 0, 0, 0, 0, 0, 0}, netmask: 128 + 1}
+               ])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::inet", [
+                 %Postgrex.INET{address: {1, 0, 0, 0, 0, 0, 0, 0}, netmask: 0 - 1}
+               ])
+             )
+  end
+
+  test "encode enforces bounds on macaddr", context do
+    # macaddr octet's range is 0 to 255
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::macaddr", [%Postgrex.MACADDR{address: {255 + 1, 0, 0, 0, 0, 0}}])
+             )
+
+    assert %DBConnection.EncodeError{} =
+             catch_error(
+               query("SELECT $1::macaddr", [%Postgrex.MACADDR{address: {0 - 1, 0, 0, 0, 0, 0}}])
+             )
   end
 
   test "encode bit string", context do
@@ -1891,6 +2179,40 @@ defmodule QueryTest do
            end) =~ "** (Postgrex.Error) FATAL 57P01 (admin_shutdown)"
   end
 
+  test "terminate backend during query returns FATAL error", context do
+    Process.flag(:trap_exit, true)
+    assert {:ok, pid} = P.start_link([idle_interval: 10] ++ context[:options])
+
+    %Postgrex.Result{connection_id: connection_id} = Postgrex.query!(pid, "SELECT 42", [])
+
+    task =
+      Task.async(fn ->
+        receive do
+          :go -> :ok
+        end
+
+        Postgrex.query(pid, "SELECT pg_sleep(10)", [])
+      end)
+
+    :erlang.trace(task.pid, true, [:call])
+    :erlang.trace_pattern({Postgrex.Protocol, :recv_bind, :_}, [], [:local])
+
+    send(task.pid, :go)
+
+    assert_receive {:trace, _, :call, {Postgrex.Protocol, :recv_bind, _}}, 200
+
+    assert [[true]] = query("SELECT pg_terminate_backend($1)", [connection_id])
+
+    assert {:error, %Postgrex.Error{postgres: %{code: :admin_shutdown, severity: "FATAL"}}} =
+             Task.await(task, 5000)
+
+    assert_receive {:EXIT, ^pid, :killed}, 5000
+  after
+    :erlang.trace_pattern({Postgrex.Protocol, :recv_bind, :_}, false, [])
+    :erlang.trace(:all, false, [:call])
+  end
+
+  @tag :unix
   test "terminate backend with socket", context do
     Process.flag(:trap_exit, true)
     socket = System.get_env("PG_SOCKET_DIR") || "/tmp"
@@ -1964,5 +2286,103 @@ defmodule QueryTest do
     assert_raise FunctionClauseError, fn ->
       Postgrex.execute!(context[:pid], "name", "postgrex")
     end
+  end
+
+  test "disconnect_and_retry with prepare" do
+    # Start new connection so we can retry on disconnect
+    opts = [database: "postgrex_test", backoff_min: 1, backoff_max: 1]
+    {:ok, pid} = P.start_link(opts)
+
+    # Drop socket
+    disconnect(pid)
+
+    # Assert preparation happens instead of returning error
+    assert {:ok, _} = P.prepare(pid, "42", "SELECT 42")
+  end
+
+  test "disconnect_and_retry with transaction" do
+    # Start new connection so we can retry on disconnect
+    opts = [database: "postgrex_test", backoff_min: 1, backoff_max: 1]
+    {:ok, pid} = P.start_link(opts)
+
+    # Drop socket
+    disconnect(pid)
+
+    # Assert transaction happens instead of returning error
+    assert {:ok, _} = P.transaction(pid, fn conn -> P.query(conn, "SELECT 1", []) end)
+  end
+
+  test "disconnect_and_retry with closing prepared statement" do
+    # Start new connection so we can retry on disconnect
+    opts = [database: "postgrex_test", backoff_min: 1, backoff_max: 1]
+    {:ok, pid} = P.start_link(opts)
+
+    # Prepare query that we wil try to close after disconnecting
+    {:ok, query} = P.prepare(pid, "42", "SELECT 42")
+
+    # Drop socket
+    disconnect(pid)
+
+    # Assert close happens instead of returning error
+    assert :ok = P.close(pid, query)
+  end
+
+  test "disconnect_and_retry on attempting execution of prepared statement" do
+    # Start new connection so we can retry on disconnect
+    opts = [database: "postgrex_test", backoff_min: 1, backoff_max: 1]
+    {:ok, pid} = P.start_link(opts)
+
+    # Prepare query that we wil try to execute after disconnecting
+    {:ok, query} = P.prepare(pid, "42", "SELECT 42")
+
+    # Drop socket
+    disconnect(pid)
+
+    # Assert execute happens instead of returning error
+    assert {:ok, _, _} = P.execute(pid, query, [])
+  end
+
+  test "query with query_type: text", context do
+    {:ok, %{rows: result}} =
+      P.query(context[:pid], "SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY[3, 4])", [],
+        query_type: :text
+      )
+
+    assert result == [["1", "3"], ["2", "4"]]
+
+    %{rows: result} =
+      P.query!(context[:pid], "SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY[3, 4])", [],
+        query_type: :text
+      )
+
+    assert result == [["1", "3"], ["2", "4"]]
+  end
+
+  test "query with query_type: :text only returns first result", context do
+    {:ok, %{rows: result}} =
+      P.query(context[:pid], "SELECT 1; SELECT 2", [], query_type: :text)
+
+    assert result == [["1"]]
+  end
+
+  test "query with query_type: :text handles errors properly", context do
+    {:error, %Postgrex.Error{}} =
+      P.query(context[:pid], "SELEC;", [], query_type: :text)
+
+    assert_raise Postgrex.Error, fn ->
+      P.query!(context[:pid], "SELEC;", [], query_type: :text)
+    end
+  end
+
+  defp disconnect(pid) do
+    sock = DBConnection.run(pid, &get_socket/1)
+    :gen_tcp.shutdown(sock, :read_write)
+  end
+
+  defp get_socket(conn) do
+    {:pool_ref, _, _, _, holder, _} = conn.pool_ref
+    [{:conn, _, _, state, _, _, _, _}] = :ets.lookup(holder, :conn)
+    {:gen_tcp, sock} = state.sock
+    sock
   end
 end

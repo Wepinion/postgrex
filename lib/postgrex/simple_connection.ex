@@ -299,6 +299,8 @@ defmodule Postgrex.SimpleConnection do
   @doc false
   @impl :gen_statem
   def init({mod, args, opts}) do
+    Postgrex.Utils.set_label({Postgrex.SimpleConnection, mod})
+
     case mod.init(args) do
       {:ok, mod_state} ->
         idle_timeout = opts[:idle_timeout]
@@ -357,13 +359,17 @@ defmodule Postgrex.SimpleConnection do
       {:ok, protocol} ->
         state = %{state | protocol: protocol}
 
-        with {:keep_state, state, _} <- maybe_handle(mod, :handle_connect, [mod_state], state) do
-          {:keep_state, state}
-        end
+        maybe_handle(mod, :handle_connect, [mod_state], state)
 
       {:error, reason} ->
         Logger.error(
-          "#{inspect(pid_or_name())} (#{inspect(mod)}) failed to connect to Postgres: #{Exception.format(:error, reason)}"
+          %{
+            log_id: {Postgrex, :connection_error},
+            pid_or_name: pid_or_name(),
+            mod: mod,
+            reason: reason
+          },
+          report_cb: &__MODULE__._format_connection_error/1
         )
 
         if state.auto_reconnect do
@@ -389,8 +395,19 @@ defmodule Postgrex.SimpleConnection do
     handle(mod, :handle_call, [msg, callback_from, mod_state], from, state)
   end
 
-  def handle_event(:timeout, nil, @state, %{protocol: protocol} = state) do
-    case Protocol.ping(protocol) do
+  def handle_event(:timeout, nil, @state, %{protocol: nil} = state) do
+    {:keep_state, state}
+  end
+
+  def handle_event(
+        :timeout,
+        nil,
+        @state,
+        %{protocol: protocol, state: {mod, mod_state}} = state
+      ) do
+    opts = [notify: &mod.notify(&1, &2, mod_state)]
+
+    case Protocol.ping(protocol, opts) do
       {:ok, protocol} ->
         {:keep_state, %{state | protocol: protocol}, {:timeout, state.idle_interval, nil}}
 
@@ -426,6 +443,16 @@ defmodule Postgrex.SimpleConnection do
 
   ## Helpers
 
+  @doc false
+  def _format_connection_error(report) do
+    {"~ts (~ts) failed to connect to Postgres: ~ts",
+     [
+       inspect(report.pid_or_name),
+       inspect(report.mod),
+       Exception.format(:error, report.reason)
+     ]}
+  end
+
   defp maybe_handle(mod, fun, args, state) do
     if function_exported?(mod, fun, length(args)) do
       handle(mod, fun, args, nil, state)
@@ -451,7 +478,14 @@ defmodule Postgrex.SimpleConnection do
           handle(mod, :handle_result, [results, mod_state], from, state)
         else
           {:error, %Postgrex.Error{} = error, protocol} ->
-            handle(mod, :handle_result, [error, mod_state], from, %{state | protocol: protocol})
+            case Protocol.checkin(protocol) do
+              {:ok, protocol} ->
+                state = %{state | protocol: protocol}
+                handle(mod, :handle_result, [error, mod_state], from, state)
+
+              {:disconnect, reason, protocol} ->
+                reconnect_or_stop(:disconnect, reason, protocol, state)
+            end
 
           {:disconnect, reason, protocol} ->
             reconnect_or_stop(:disconnect, reason, protocol, state)

@@ -38,6 +38,18 @@ defmodule StreamTest do
     end)
   end
 
+  test "rejects invalid comments", context do
+    transaction(fn conn ->
+      assert_raise Postgrex.Error, fn ->
+        stream("SELECT 123", [], comment: "*/ UNION SELECT 456 --")
+      end
+
+      assert_raise Postgrex.Error, fn ->
+        stream("SELECT 123", [], comment: <<0>> <> "comment")
+      end
+    end)
+  end
+
   test "results contain num rows", context do
     query = prepare("", "SELECT * FROM generate_series(1, 2)")
 
@@ -409,7 +421,7 @@ defmodule StreamTest do
       assert_received %DBConnection.LogEntry{} = entry
       assert entry.query.query == query
 
-      assert {:ok, ^query, %{command: :copy_stream, rows: nil, num_rows: :copy_stream}} =
+      assert {:ok, ^query, %{command: :copy_stream, rows: nil, num_rows: nil}} =
                entry.result
 
       assert_received %DBConnection.LogEntry{} = entry
@@ -678,7 +690,7 @@ defmodule StreamTest do
       assert_received %DBConnection.LogEntry{} = entry
       assert entry.query.query == query_in
 
-      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: :copy_stream}} =
+      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: nil}} =
                entry.result
 
       assert_received %DBConnection.LogEntry{} = entry
@@ -706,7 +718,7 @@ defmodule StreamTest do
       assert_received %DBConnection.LogEntry{} = entry
       assert entry.query.query == query_in
 
-      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: :copy_stream}} =
+      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: nil}} =
                entry.result
 
       assert_received %DBConnection.LogEntry{} = entry
@@ -746,7 +758,7 @@ defmodule StreamTest do
       assert_received %DBConnection.LogEntry{} = entry
       assert entry.query.query == query_in
 
-      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: :copy_stream}} =
+      assert {:ok, ^query_in, %{command: :copy_stream, rows: nil, num_rows: nil}} =
                entry.result
 
       assert_received %DBConnection.LogEntry{} = entry

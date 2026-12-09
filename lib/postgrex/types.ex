@@ -6,6 +6,16 @@ defmodule Postgrex.Types do
   alias Postgrex.TypeInfo
   import Postgrex.BinaryUtils
 
+  @type_categories %{
+    "b" => :base,
+    "c" => :composite,
+    "d" => :domain,
+    "e" => :enum,
+    "p" => :pseudo,
+    "r" => :range,
+    "m" => :multirange
+  }
+
   @typedoc """
   PostgreSQL internal identifier that maps to a type. See
   <https://www.postgresql.org/docs/9.4/static/datatype-oid.html>.
@@ -43,7 +53,10 @@ defmodule Postgrex.Types do
   end
 
   @doc false
-  @spec bootstrap_query({pos_integer, non_neg_integer, non_neg_integer}, state) :: binary | nil
+  @spec bootstrap_query({pos_integer, non_neg_integer, non_neg_integer}, %{
+          optional(atom) => any,
+          types: state
+        }) :: binary | nil
   def bootstrap_query(version, %{types: {_, table}} = s) do
     case :ets.info(table, :size) do
       0 ->
@@ -64,25 +77,18 @@ defmodule Postgrex.Types do
   end
 
   defp build_bootstrap_query(version, filter_oids, s) do
-    {typelem, join_domain} =
-      if version >= {9, 0, 0} do
-        {"coalesce(d.typelem, t.typelem)", "LEFT JOIN pg_type AS d ON t.typbasetype = d.oid"}
-      else
-        {"t.typelem", ""}
-      end
-
-    {rngsubtype, join_range} =
+    {base_oid, join_range} =
       cond do
         version >= {14, 0, 0} ->
-          {"coalesce(r.rngsubtype, 0)",
-           "LEFT JOIN pg_range AS r ON r.rngtypid = t.oid OR r.rngmultitypid = t.oid OR (t.typbasetype <> 0 AND r.rngtypid = t.typbasetype)"}
+          {"coalesce(r.rngsubtype, t.typbasetype)",
+           "LEFT JOIN pg_range AS r ON r.rngtypid = t.oid OR r.rngmultitypid = t.oid"}
 
         version >= {9, 2, 0} ->
-          {"coalesce(r.rngsubtype, 0)",
-           "LEFT JOIN pg_range AS r ON r.rngtypid = t.oid OR (t.typbasetype <> 0 AND r.rngtypid = t.typbasetype)"}
+          {"coalesce(r.rngsubtype, t.typbasetype)",
+           "LEFT JOIN pg_range AS r ON r.rngtypid = t.oid"}
 
         true ->
-          {"0", ""}
+          {"t.typbasetype", ""}
       end
 
     comp_oids =
@@ -93,24 +99,26 @@ defmodule Postgrex.Types do
         ARRAY (
           SELECT a.atttypid
           FROM pg_attribute AS a
-          WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+          WHERE a.attrelid =  t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
           ORDER BY a.attnum
         )
         """
       end
 
     """
-    SELECT t.oid, t.typname, t.typsend, t.typreceive, t.typoutput, t.typinput,
-           #{typelem}, #{rngsubtype}, #{comp_oids}
+    SELECT t.oid, t.typname, t.typtype, t.typsend, t.typreceive, t.typoutput, t.typinput,
+           t.typelem, #{base_oid}, #{comp_oids}
     FROM pg_type AS t
-    #{join_domain}
     #{join_range}
     #{filter_oids}
     """
   end
 
   @doc false
-  @spec reload_query({pos_integer, non_neg_integer, non_neg_integer}, [oid, ...], state) ::
+  @spec reload_query({pos_integer, non_neg_integer, non_neg_integer}, [oid, ...], %{
+          optional(atom) => any,
+          types: state
+        }) ::
           binary | nil
   def reload_query(version, oids, %{types: {_, table}} = s) do
     case Enum.reject(oids, &:ets.member(table, &1)) do
@@ -125,7 +133,10 @@ defmodule Postgrex.Types do
   @doc false
   @spec build_type_info(binary) :: TypeInfo.t()
   def build_type_info(row) do
-    [oid, type, send, receive, output, input, array_oid, base_oid, comp_oids] = row_decode(row)
+    [oid, type, category, send, receive, output, input, array_oid, base_oid, comp_oids] =
+      row_decode(row)
+
+    category = Map.get(@type_categories, category, :unknown)
     oid = String.to_integer(oid)
     array_oid = String.to_integer(array_oid)
     base_oid = String.to_integer(base_oid)
@@ -134,7 +145,8 @@ defmodule Postgrex.Types do
     %TypeInfo{
       oid: oid,
       type: :binary.copy(type),
-      send: :binary.copy(send),
+      category: category,
+      send: unqualify_proc(send),
       receive: :binary.copy(receive),
       output: :binary.copy(output),
       input: :binary.copy(input),
@@ -144,21 +156,41 @@ defmodule Postgrex.Types do
     }
   end
 
+  defp unqualify_proc("pg_catalog." <> name), do: :binary.copy(name)
+  defp unqualify_proc(name), do: :binary.copy(name)
+
   @doc false
   @spec associate_type_infos([TypeInfo.t()], state) :: :ok
   def associate_type_infos(type_infos, {module, table}) do
     _ =
       for %TypeInfo{oid: oid} = type_info <- type_infos do
-        true = :ets.insert_new(table, {oid, type_info, nil})
+        true = :ets.insert_new(table, {oid, type_info, :associating})
       end
 
     _ =
       for %TypeInfo{oid: oid} = type_info <- type_infos do
-        info = find(type_info, :any, module, table)
-        true = :ets.update_element(table, oid, {3, info})
+        case find(type_info, :any, module, table) do
+          :missing_type ->
+            # Did not bootstrap necessary subtypes i.e domain over composites
+            # so we remove and rely on reload behaviour
+            :ets.delete(table, oid)
+
+          info ->
+            true = :ets.update_element(table, oid, {3, info})
+        end
       end
 
     :ok
+  end
+
+  defp find(%{category: :domain, base_type: base_oid}, formats, module, table) do
+    case resolve_domain(base_oid, table) do
+      :missing_type ->
+        :missing_type
+
+      info ->
+        find(info, formats, module, table)
+    end
   end
 
   defp find(type_info, formats, module, table) do
@@ -181,13 +213,26 @@ defmodule Postgrex.Types do
     end
   end
 
+  defp resolve_domain(oid, table) do
+    case :ets.lookup(table, oid) do
+      [{_, %{category: :domain, base_type: base_oid}, _}] ->
+        resolve_domain(base_oid, table)
+
+      [{_, type_info, _}] ->
+        type_info
+
+      [] ->
+        :missing_type
+    end
+  end
+
   defp super_find(sub_oids, extension, module, table) do
     case sub_find(sub_oids, module, table, []) do
       {:ok, sub_types} ->
         {:binary, {extension, sub_oids, sub_types}}
 
-      :error ->
-        nil
+      nil_or_missing_type ->
+        nil_or_missing_type
     end
   end
 
@@ -201,12 +246,12 @@ defmodule Postgrex.Types do
           {:binary, types} ->
             sub_find(oids, module, table, [types | acc])
 
-          nil ->
-            :error
+          nil_or_missing_type ->
+            nil_or_missing_type
         end
 
       [] ->
-        :error
+        :missing_type
     end
   end
 
@@ -316,11 +361,20 @@ defmodule Postgrex.Types do
 
     * `:allow_infinite_timestamps` - A boolean controlling whether or not
       the built-in extensions `timestamp` and `timestamptz` will allow
-      a value of infinity to be decoded. Defaults to `false`.
+      infinite values (`:inf`/`:"-inf"`) to be decoded. Defaults to `false`.
+
+    * `:allow_infinite_intervals` - A boolean controlling whether or not
+      the built-in extension `interval` will allow infinite values (`:inf`/`:"-inf"`)
+      to be encoded and decoded. Defaults to `false`.
 
     * `:interval_decode_type` - The struct that intervals will be decoded
       into. Either `Postgrex.Interval` or `Duration` (Elixir 1.17.0+ only).
-      Defaults to `Postgrex.Interval`.
+      Defaults to `Postgrex.Interval`. Note that, like `Postgrex.Interval`,
+      the decoded `Duration` keeps the same coarse units returned by
+      PostgreSQL: the time part is stored in `:second` and is not split into
+      `:hour`/`:minute`. For example, the interval `1 day 02:03:04` decodes to
+      `%Duration{day: 1, second: 7384}`, not `%Duration{day: 1, hour: 2,
+      minute: 3, second: 4}`. Both represent the same value.
 
   """
   def define(module, extensions, opts \\ []) do
@@ -359,6 +413,9 @@ defmodule Postgrex.Types do
     else
       {_, _} = info ->
         {:ok, info}
+
+      :associating ->
+        {:error, nil, mod}
 
       nil ->
         fetch_type_info(oid, mod, table)

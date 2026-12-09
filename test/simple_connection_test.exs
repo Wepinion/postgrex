@@ -1,7 +1,8 @@
 defmodule SimpleConnectionTest do
   use ExUnit.Case, async: true
 
-  alias Postgrex.SimpleConnection, as: SC
+  alias Postgrex.{Protocol, SimpleConnection}
+  alias SimpleConnection, as: SC
 
   defmodule Conn do
     @behaviour Postgrex.SimpleConnection
@@ -60,6 +61,33 @@ defmodule SimpleConnectionTest do
     end
   end
 
+  defmodule DropOnConnect do
+    @behaviour Postgrex.SimpleConnection
+
+    @impl true
+    def init(pid), do: {:ok, %{pid: pid, connects: 0}}
+
+    @impl true
+    def notify(_channel, _payload, _state), do: :ok
+
+    @impl true
+    def handle_connect(%{connects: 0} = state) do
+      {:query, "SELECT pg_terminate_backend(pg_backend_pid())", %{state | connects: 1}}
+    end
+
+    def handle_connect(state) do
+      send(state.pid, :reconnected)
+      {:noreply, state}
+    end
+  end
+
+  defmodule Socket do
+    def send(pid, data) do
+      Kernel.send(pid, {:sent, IO.iodata_to_binary(data)})
+      :ok
+    end
+  end
+
   @opts [database: "postgrex_test", sync_connect: true, auto_reconnect: false]
 
   setup context do
@@ -98,8 +126,50 @@ defmodule SimpleConnectionTest do
       assert result2.num_rows == 1
     end
 
+    test "relaying empty query results", context do
+      assert {:ok,
+              [
+                %Postgrex.Result{
+                  command: nil,
+                  columns: nil,
+                  rows: nil,
+                  num_rows: 0
+                }
+              ]} = SC.call(context.conn, {:query, ""})
+
+      assert {:ok, [%Postgrex.Result{command: nil, rows: nil, num_rows: 0}]} =
+               SC.call(context.conn, {:query, "-- no statement"})
+
+      assert {:ok, [%Postgrex.Result{rows: [["1"]]}]} =
+               SC.call(context.conn, {:query, "SELECT 1"})
+    end
+
     test "relaying query errors", context do
       assert {:ok, %Postgrex.Error{}} = SC.call(context.conn, {:query, "SELCT"})
+    end
+
+    @tag opts: [idle_interval: :infinity]
+    test "rearms the socket after a query error", context do
+      notifier = start_supervised!({Postgrex, @opts})
+      channel = "simple_connection_error_#{System.unique_integer([:positive])}"
+
+      assert {:ok, _result} =
+               SC.call(context.conn, {:query, ~s(LISTEN "#{channel}")})
+
+      assert {:ok, _result} =
+               Postgrex.query(notifier, ~s(NOTIFY "#{channel}", 'before'), [])
+
+      assert_receive {^channel, "before"}
+
+      assert {:ok, %Postgrex.Error{postgres: %{code: :division_by_zero}}} =
+               SC.call(context.conn, {:query, "SELECT 1/0"})
+
+      assert {:ok, [active: :once]} = :inet.getopts(socket(context.conn), [:active])
+
+      assert {:ok, _result} =
+               Postgrex.query(notifier, ~s(NOTIFY "#{channel}", 'after'), [])
+
+      assert_receive {^channel, "after"}
     end
   end
 
@@ -109,6 +179,37 @@ defmodule SimpleConnectionTest do
       assert {:ok, _result} = SC.call(context.conn, {:query, ~s(NOTIFY "channel", 'hello')})
 
       assert_receive {"channel", "hello"}
+    end
+  end
+
+  describe "idle ping" do
+    test "relays notifications received while pinging" do
+      responses =
+        IO.iodata_to_binary([
+          backend_message(?A, [<<123::32>>, "events", 0, "ready", 0]),
+          backend_message(?Z, [?I])
+        ])
+
+      protocol = %Protocol{
+        sock: {Socket, self()},
+        buffer: responses,
+        postgres: :idle,
+        transactions: :naive,
+        messages: []
+      }
+
+      state = %SC{
+        idle_interval: 10,
+        protocol: protocol,
+        state: {Conn, %{pid: self()}}
+      }
+
+      assert {:keep_state, state, {:timeout, 10, nil}} =
+               SC.handle_event(:timeout, nil, :no_state, state)
+
+      assert state.protocol.buffer == ""
+      assert_receive {"events", "ready"}
+      assert_receive {:sent, <<?S, 4::32>>}
     end
   end
 
@@ -145,6 +246,14 @@ defmodule SimpleConnectionTest do
     end
 
     @tag capture_log: true
+    test "reconnects when the connection drops during the handle_connect query" do
+      opts = Keyword.merge(@opts, auto_reconnect: true, sync_connect: false)
+      start_supervised!(Supervisor.child_spec({SC, [DropOnConnect, self(), opts]}, id: :drop))
+
+      assert_receive :reconnected, 1_000
+    end
+
+    @tag capture_log: true
     test "disconnect handler is invoked and the process stays down", context do
       assert_receive {:connect, _}
 
@@ -169,5 +278,15 @@ defmodule SimpleConnectionTest do
     {_, state} = :sys.get_state(conn)
     {:gen_tcp, sock} = state.protocol.sock
     :gen_tcp.shutdown(sock, :read_write)
+  end
+
+  defp socket(conn) do
+    {_, state} = :sys.get_state(conn)
+    {:gen_tcp, sock} = state.protocol.sock
+    sock
+  end
+
+  defp backend_message(type, data) do
+    [type, <<IO.iodata_length(data) + 4::32>>, data]
   end
 end

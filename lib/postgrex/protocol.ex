@@ -1,7 +1,7 @@
 defmodule Postgrex.Protocol do
   @moduledoc false
 
-  alias Postgrex.{Types, TypeServer, Query, Cursor, Copy}
+  alias Postgrex.{Types, TypeServer, Query, TextQuery, Cursor, Copy}
   import Postgrex.{Messages, BinaryUtils}
   require Logger
   use DBConnection
@@ -32,6 +32,7 @@ defmodule Postgrex.Protocol do
             buffer: nil,
             disconnect_on_error_codes: [],
             scram: nil,
+            scram_cb: nil,
             disable_composite_types: false,
             messages: []
 
@@ -54,6 +55,8 @@ defmodule Postgrex.Protocol do
         }
 
   @type notify :: (binary, binary -> any)
+
+  @type binary_or_text_query :: Postgrex.Query.t() | Postgrex.TextQuery.t()
 
   defmacrop new_status(opts, fields \\ []) do
     defaults =
@@ -106,6 +109,19 @@ defmodule Postgrex.Protocol do
           {Keyword.merge(default_ssl_opts(), ssl_opts), opts}
       end
 
+    ssl_negotiation =
+      case opts[:ssl_negotiation] || :postgres do
+        :direct when ssl_opts == nil ->
+          raise ArgumentError, "ssl_negotiation: :direct requires the :ssl option to be set"
+
+        negotiation when negotiation in [:postgres, :direct] ->
+          negotiation
+
+        other ->
+          raise ArgumentError,
+                "expected :ssl_negotiation to be :postgres or :direct, got: #{inspect(other)}"
+      end
+
     transactions =
       case opts[:transactions] || :naive do
         :naive -> :naive
@@ -116,6 +132,16 @@ defmodule Postgrex.Protocol do
       case opts[:prepare] || :named do
         :named -> :named
         :unnamed -> :unnamed
+      end
+
+    channel_binding =
+      case opts[:channel_binding] || :prefer do
+        binding when binding in [:prefer, :require, :disable] ->
+          binding
+
+        other ->
+          raise ArgumentError,
+                "expected :channel_binding to be :prefer, :require or :disable, got: #{inspect(other)}"
       end
 
     parameters =
@@ -156,6 +182,8 @@ defmodule Postgrex.Protocol do
       prepare: prepare,
       messages: [],
       ssl: ssl_opts,
+      ssl_negotiation: ssl_negotiation,
+      channel_binding: channel_binding,
       target_server_type: target_server_type
     }
 
@@ -227,6 +255,7 @@ defmodule Postgrex.Protocol do
     with {:ok, database} <- fetch_database(opts),
          status = %{status | types_key: if(types_mod, do: {host, port, database})},
          {:ok, ret} <- connect_and_handshake(host, port, sock_opts, timeout, s, status) do
+      Postgrex.Utils.set_label({Postgrex.Protocol, database})
       {:ok, ret}
     else
       {:error, err} ->
@@ -298,12 +327,17 @@ defmodule Postgrex.Protocol do
   @spec ping(state) ::
           {:ok, state}
           | {:disconnect, Postgrex.Error.t() | %DBConnection.ConnectionError{}, state}
-  def ping(%{postgres: :transaction, transactions: :strict} = s) do
+  def ping(s), do: ping(s, [])
+
+  @spec ping(state, Keyword.t()) ::
+          {:ok, state}
+          | {:disconnect, Postgrex.Error.t() | %DBConnection.ConnectionError{}, state}
+  def ping(%{postgres: :transaction, transactions: :strict} = s, _opts) do
     sync_error(s, :transaction)
   end
 
-  def ping(%{buffer: buffer} = s) do
-    status = new_status([], mode: :transaction)
+  def ping(%{buffer: buffer} = s, opts) do
+    status = new_status(opts, mode: :transaction)
     s = %{s | buffer: nil}
 
     case msg_send(s, msg_sync(), buffer) do
@@ -350,7 +384,7 @@ defmodule Postgrex.Protocol do
           | {:error, %ArgumentError{} | Postgrex.Error.t(), state}
           | {:error, %DBConnection.TransactionError{}, state}
           | {:disconnect, %RuntimeError{}, state}
-          | {:disconnect, %DBConnection.ConnectionError{}, state}
+          | {:disconnect | :disconnect_and_retry, %DBConnection.ConnectionError{}, state}
   def handle_prepare(%Query{} = query, _, %{postgres: {_, _}} = s) do
     lock_error(s, :prepare, query)
   end
@@ -365,15 +399,18 @@ defmodule Postgrex.Protocol do
   def handle_prepare(%Query{name: ""} = query, opts, s) do
     prepare = Keyword.get(opts, :postgrex_prepare, false)
     status = new_status(opts, prepare: prepare)
+    comment = Keyword.get(opts, :comment)
 
-    case prepare do
-      true ->
-        parse_describe_close(s, status, query)
+    result =
+      case prepare do
+        true ->
+          parse_describe_close(s, status, query)
 
-      false ->
-        comment = Keyword.get(opts, :comment)
-        parse_describe_flush(s, status, query, comment)
-    end
+        false ->
+          parse_describe_flush(s, status, query, comment)
+      end
+
+    handle_disconnect_retry(result)
   end
 
   def handle_prepare(%Query{} = query, opts, %{queries: nil} = s) do
@@ -395,8 +432,9 @@ defmodule Postgrex.Protocol do
           false -> close_parse_describe_flush(s, status, query, comment)
         end
 
-      with {:ok, query, s} <- result do
-        {:ok, query, %{s | messages: []}}
+      case result do
+        {:ok, query, s} -> {:ok, query, %{s | messages: []}}
+        other -> handle_disconnect_retry(other)
       end
     end
   end
@@ -417,16 +455,30 @@ defmodule Postgrex.Protocol do
     end
   end
 
-  @spec handle_execute(Postgrex.Query.t(), list, Keyword.t(), state) ::
-          {:ok, Postgrex.Query.t(), Postgrex.Result.t() | Postgrex.Copy.t(), state}
+  @spec handle_execute(binary_or_text_query, list, Keyword.t(), state) ::
+          {:ok, binary_or_text_query,
+           Postgrex.Result.t() | [Postgrex.Result.t()] | Postgrex.Copy.t(), state}
           | {:error, %ArgumentError{} | Postgrex.Error.t(), state}
           | {:error, %DBConnection.TransactionError{}, state}
           | {:disconnect, %RuntimeError{}, state}
-          | {:disconnect, %DBConnection.ConnectionError{}, state}
+          | {:disconnect | :disconnect_and_retry, %DBConnection.ConnectionError{}, state}
   def handle_execute(%Query{} = query, params, opts, s) do
     case Keyword.get(opts, :postgrex_copy, false) do
-      true -> handle_execute_copy(query, params, opts, s)
-      false -> handle_execute_result(query, params, opts, s)
+      true ->
+        handle_execute_copy(query, params, opts, s)
+
+      false ->
+        handle_execute_result(query, params, opts, s)
+    end
+  end
+
+  def handle_execute(%TextQuery{statement: statement} = query, [], opts, s) do
+    case handle_simple(statement, opts, s) do
+      {:ok, [first_result | _], s} ->
+        {:ok, query, first_result, s}
+
+      {error, _, _} = other when error in [:error, :disconnect] ->
+        other
     end
   end
 
@@ -503,9 +555,10 @@ defmodule Postgrex.Protocol do
           {:ok, Postgrex.Result.t(), state}
           | {:error, %ArgumentError{} | Postgrex.Error.t(), state}
           | {:disconnect, %RuntimeError{}, state}
-          | {:disconnect, %DBConnection.ConnectionError{}, state}
+          | {:disconnect | :disconnect_and_retry, %DBConnection.ConnectionError{}, state}
   def handle_close(%Query{ref: ref} = query, opts, %{postgres: {_, ref}} = s) do
-    flushed_close(s, new_status(opts), query)
+    result = flushed_close(s, new_status(opts), query)
+    handle_disconnect_retry(result)
   end
 
   def handle_close(%Query{} = query, _, %{postgres: {_, _}} = s) do
@@ -513,7 +566,8 @@ defmodule Postgrex.Protocol do
   end
 
   def handle_close(%Query{} = query, opts, s) do
-    close(s, new_status(opts), query)
+    result = close(s, new_status(opts), query)
+    handle_disconnect_retry(result)
   end
 
   @impl true
@@ -582,7 +636,8 @@ defmodule Postgrex.Protocol do
           {:ok, Postgrex.Result.t(), state}
           | {DBConnection.status(), state}
           | {:disconnect, %RuntimeError{}, state}
-          | {:disconnect, %DBConnection.ConnectionError{} | Postgrex.Error.t(), state}
+          | {:disconnect | :disconnect_and_retry,
+             %DBConnection.ConnectionError{} | Postgrex.Error.t(), state}
   def handle_begin(_, %{postgres: {_, _}} = s) do
     lock_error(s, :begin)
   end
@@ -591,7 +646,8 @@ defmodule Postgrex.Protocol do
     case Keyword.get(opts, :mode, :transaction) do
       :transaction when postgres == :idle ->
         statement = "BEGIN"
-        handle_transaction(statement, opts, s)
+        result = handle_transaction(statement, opts, s)
+        handle_disconnect_retry(result)
 
       :savepoint when postgres == :transaction ->
         statement = "SAVEPOINT postgrex_savepoint"
@@ -785,15 +841,14 @@ defmodule Postgrex.Protocol do
   @doc false
   def handshake_shutdown(timeout, pid, sock) do
     if Process.alive?(pid) do
-      Logger.error(fn ->
-        [
-          inspect(__MODULE__),
-          " (",
-          inspect(pid),
-          ") timed out because it was handshaking for longer than ",
-          to_string(timeout) | "ms"
-        ]
-      end)
+      Logger.error(
+        %{
+          log_id: {Postgrex, :handshake_shutdown},
+          pid: pid,
+          timeout: timeout
+        },
+        report_cb: &__MODULE__._format_handshake_shutdown/1
+      )
 
       :gen_tcp.shutdown(sock, :read_write)
     end
@@ -804,6 +859,12 @@ defmodule Postgrex.Protocol do
   def cancel_handshake_timer({:timer, tref}) do
     {:ok, _} = :timer.cancel(tref)
     :ok
+  end
+
+  @doc false
+  def _format_handshake_shutdown(report) do
+    {"~ts (~tw) timed out because it was handshaking for longer than ~twms",
+     [inspect(__MODULE__), report.pid, report.timeout]}
   end
 
   defp do_handshake(_host, s, %{ssl: nil} = status), do: startup(s, status)
@@ -818,6 +879,13 @@ defmodule Postgrex.Protocol do
   end
 
   ## ssl
+
+  defp ssl(s, %{ssl_negotiation: :direct} = status, ssl_opts) do
+    # The server only accepts a direct TLS connection when the client
+    # negotiates the "postgresql" ALPN protocol.
+    ssl_opts = Keyword.put(ssl_opts, :alpn_advertised_protocols, ["postgresql"])
+    ssl_connect(s, status, ssl_opts)
+  end
 
   defp ssl(s, status, ssl_opts) do
     case msg_send(s, msg_ssl_request(), "") do
@@ -854,10 +922,32 @@ defmodule Postgrex.Protocol do
   defp ssl_connect(%{sock: {:gen_tcp, sock}, timeout: timeout} = s, status, ssl_opts) do
     case :ssl.connect(sock, ssl_opts, timeout) do
       {:ok, ssl_sock} ->
-        startup(%{s | sock: {:ssl, ssl_sock}}, status)
+        # SSL options may hold sensitive data (such as keys and their passwords)
+        # and are no longer needed, so we clear them to avoid leaking them in logs
+        ssl_startup(%{s | sock: {:ssl, ssl_sock}}, %{status | ssl: nil})
 
       {:error, reason} ->
         disconnect(s, :ssl, "connect", reason)
+    end
+  end
+
+  defp ssl_startup(s, %{ssl_negotiation: :postgres} = status), do: startup(s, status)
+
+  # ALPN is mandatory for direct SSL connections.
+  defp ssl_startup(%{sock: {:ssl, sock}} = s, %{ssl_negotiation: :direct} = status) do
+    case :ssl.negotiated_protocol(sock) do
+      {:ok, "postgresql"} ->
+        startup(s, status)
+
+      {:ok, _} ->
+        message = "SSL connection was established with unexpected ALPN protocol"
+        disconnect(s, %Postgrex.Error{message: message}, "")
+
+      {:error, :protocol_not_negotiated} ->
+        message =
+          "direct SSL connection was established without ALPN protocol negotiation extension"
+
+        disconnect(s, %Postgrex.Error{message: message}, "")
     end
   end
 
@@ -880,7 +970,29 @@ defmodule Postgrex.Protocol do
   defp auth_recv(s, status, buffer) do
     case msg_recv(s, :infinity, buffer) do
       {:ok, msg_auth(type: :ok), buffer} ->
-        init_recv(s, status, buffer)
+        # When channel binding is required, the server must not be able to
+        # finish authentication without it.
+        if status.channel_binding == :require and
+             not match?({"SCRAM-SHA-256-PLUS", _, _}, s.scram_cb) do
+          disconnect(
+            s,
+            %Postgrex.Error{message: "channel binding is required but the server did not use it"},
+            buffer
+          )
+        else
+          # The password is no longer needed once authenticated,
+          # so we clear it to avoid leaking it in logs
+          status = %{status | opts: Keyword.delete(status.opts, :password)}
+          init_recv(s, status, buffer)
+        end
+
+      {:ok, msg_auth(type: type), buffer}
+      when status.channel_binding == :require and type in [:cleartext, :md5] ->
+        disconnect(
+          s,
+          %Postgrex.Error{message: "channel binding is required but the server did not use it"},
+          buffer
+        )
 
       {:ok, msg_auth(type: :cleartext), buffer} ->
         auth_cleartext(s, status, buffer)
@@ -888,8 +1000,8 @@ defmodule Postgrex.Protocol do
       {:ok, msg_auth(type: :md5, data: salt), buffer} ->
         auth_md5(s, status, salt, buffer)
 
-      {:ok, msg_auth(type: :sasl, data: _), buffer} ->
-        auth_sasl(s, status, buffer)
+      {:ok, msg_auth(type: :sasl, data: mechanisms), buffer} ->
+        auth_sasl(s, status, mechanisms, buffer)
 
       {:ok, msg_auth(type: :sasl_cont, data: data), buffer} ->
         auth_cont(s, status, data, buffer)
@@ -919,12 +1031,19 @@ defmodule Postgrex.Protocol do
     auth_send(s, msg_password(pass: ["md5", digest, 0]), status, buffer)
   end
 
-  defp auth_sasl(s, status = _, buffer) do
-    auth_send(s, msg_password(pass: Postgrex.SCRAM.client_first()), status, buffer)
+  defp auth_sasl(s, %{channel_binding: channel_binding} = status, mechanisms, buffer) do
+    case Postgrex.SCRAM.negotiate_channel_binding(mechanisms, s.sock, channel_binding) do
+      {:ok, cb} ->
+        s = %{s | scram_cb: cb}
+        auth_send(s, msg_password(pass: Postgrex.SCRAM.client_first(cb)), status, buffer)
+
+      {:error, error} ->
+        disconnect(s, error, buffer)
+    end
   end
 
   defp auth_cont(s, %{opts: opts} = status, data, buffer) do
-    {client_final_msg, scram_state} = Postgrex.SCRAM.client_final(data, opts)
+    {client_final_msg, scram_state} = Postgrex.SCRAM.client_final(data, s.scram_cb, opts)
     s = %{s | scram: scram_state}
     auth_send(s, msg_password(pass: client_final_msg), status, buffer)
   end
@@ -1200,6 +1319,10 @@ defmodule Postgrex.Protocol do
         {result, s} = done(s, columns, Enum.reverse(rows), [tag])
         recv_simple(s, status, [result | results], [], [], buffer, timeout)
 
+      {:ok, msg_empty_query(), buffer} ->
+        {result, s} = done_empty(s)
+        recv_simple(s, status, [result | results], [], [], buffer, timeout)
+
       {:ok, msg_error(fields: fields), buffer} ->
         err = Postgrex.Error.exception(postgres: fields)
         error_ready(s, status, err, buffer)
@@ -1226,56 +1349,63 @@ defmodule Postgrex.Protocol do
     msg_send(s, msgs, buffer)
   end
 
-  @spec handle_copy_recv(any, Keyword.t(), state) ::
+  @spec handle_copy_recv(any, pos_integer() | nil, state) ::
           {:ok, [binary | atom], state}
           | :unknown
           | {:error, Postgrex.Error.t(), state}
           | {:disconnect, %DBConnection.ConnectionError{}, state}
   def handle_copy_recv(msg, max_copies, s) do
+    handle_copy_recv(msg, max_copies, s, true)
+  end
+
+  def handle_copy_recv(msg, max_copies, s, reactivate?) do
     case handle_socket(msg, s) do
-      {:data, data} -> handle_copy_recv(s, max_copies, [], 0, data)
+      {:data, data} -> handle_copy_recv(s, max_copies, [], 0, data, reactivate?)
       :ignore -> {:ok, [], s}
       :unknown -> :unknown
       disconnect -> disconnect
     end
   end
 
-  defp handle_copy_recv(s, max_copies, copies, max_copies, buffer) do
-    with {:ok, s} <- activate(s, buffer) do
+  defp handle_copy_recv(s, max_copies, copies, max_copies, buffer, reactivate?) do
+    with {:ok, s} <- copy_recv_buffer(s, buffer, reactivate?) do
       {:ok, Enum.reverse(copies), s}
     end
   end
 
-  defp handle_copy_recv(%{timeout: timeout} = s, max_copies, copies, ncopies, buffer) do
+  defp handle_copy_recv(%{timeout: timeout} = s, max_copies, copies, ncopies, buffer, reactivate?) do
     case msg_recv(s, timeout, buffer) do
       {:ok, msg_error(fields: fields), buffer} ->
         disconnect(s, Postgrex.Error.exception(postgres: fields), buffer)
 
       {:ok, msg_copy_data(data: data), <<>>} ->
-        with {:ok, s} <- activate(s, <<>>) do
+        with {:ok, s} <- copy_recv_buffer(s, <<>>, reactivate?) do
           {:ok, Enum.reverse([data | copies]), s}
         end
 
       {:ok, msg_copy_data(data: data), buffer} ->
-        handle_copy_recv(s, max_copies, [data | copies], ncopies + 1, buffer)
+        handle_copy_recv(s, max_copies, [data | copies], ncopies + 1, buffer, reactivate?)
 
       {:ok, msg_copy_done(), buffer} ->
-        handle_copy_recv(s, max_copies, copies, ncopies, buffer)
+        handle_copy_recv(s, max_copies, copies, ncopies, buffer, reactivate?)
 
       {:ok, msg_command_complete(), buffer} ->
-        handle_copy_recv(s, max_copies, copies, ncopies, buffer)
+        handle_copy_recv(s, max_copies, copies, ncopies, buffer, reactivate?)
 
       {:ok, msg_ready(status: postgres), buffer} ->
         s = %{s | postgres: postgres, buffer: buffer}
         {:ok, Enum.reverse([:copy_done | copies]), s}
 
       {:ok, _msg, buffer} ->
-        handle_copy_recv(s, max_copies, copies, ncopies, buffer)
+        handle_copy_recv(s, max_copies, copies, ncopies, buffer, reactivate?)
 
       {:disconnect, _, _} = dis ->
         dis
     end
   end
+
+  defp copy_recv_buffer(s, buffer, true), do: activate(s, buffer)
+  defp copy_recv_buffer(s, buffer, false), do: {:ok, %{s | buffer: buffer}}
 
   @spec handle_streaming(String.t() | iolist(), state) ::
           {:ok, state}
@@ -1305,6 +1435,11 @@ defmodule Postgrex.Protocol do
         status = new_status([], mode: :transaction)
         err = Postgrex.Error.exception(postgres: fields)
         error_ready(s, status, err, buffer)
+
+      {:ok, msg, buffer} ->
+        status = new_status([], mode: :transaction)
+        s = handle_msg(s, status, msg)
+        recv_streaming(s, buffer)
 
       {:disconnect, _, _} = dis ->
         dis
@@ -1898,7 +2033,12 @@ defmodule Postgrex.Protocol do
     end)
 
     ref = make_ref()
-    {_, mon} = spawn_monitor(fn -> reload_init(s, status, oids, ref, buffer) end)
+
+    {_, mon} =
+      spawn_monitor(fn ->
+        Postgrex.Utils.set_label({Postgrex.Protocol, :fetch_type_info})
+        reload_init(s, status, oids, ref, buffer)
+      end)
 
     receive do
       {:DOWN, ^mon, _, _, {^ref, s, buffer}} ->
@@ -2096,7 +2236,7 @@ defmodule Postgrex.Protocol do
         bind_execute_close(s, status, query, params)
 
       {error, _, _} = other when error in [:error, :disconnect] ->
-        other
+        handle_disconnect_retry(other)
     end
   end
 
@@ -2108,7 +2248,7 @@ defmodule Postgrex.Protocol do
         bind_execute(s, status, query, params)
 
       {error, _, _} = other when error in [:error, :disconnect] ->
-        other
+        handle_disconnect_retry(other)
     end
   end
 
@@ -2129,8 +2269,8 @@ defmodule Postgrex.Protocol do
       msg_sync()
     ]
 
-    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer),
-         {:ok, s, buffer} <- recv_bind(s, status, buffer),
+    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
+         {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s, buffer} <- recv_close(s, status, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
@@ -2140,7 +2280,7 @@ defmodule Postgrex.Protocol do
         error_ready(s, status, err, buffer)
         |> maybe_disconnect()
 
-      {:disconnect, _err, _s} = disconnect ->
+      {_disconnect_or_retry, _err, _s} = disconnect ->
         disconnect
     end
   end
@@ -2166,8 +2306,8 @@ defmodule Postgrex.Protocol do
       msg_sync()
     ]
 
-    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer),
-         {:ok, s, buffer} <- recv_bind(s, status, buffer),
+    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
+         {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
       {:ok, query, result, s}
@@ -2178,7 +2318,7 @@ defmodule Postgrex.Protocol do
         error_ready(s, status, err, buffer)
         |> maybe_disconnect()
 
-      {:disconnect, _err, _s} = disconnect ->
+      {_disconnect_or_retry, _err, _s} = disconnect ->
         disconnect
     end
   end
@@ -2715,7 +2855,7 @@ defmodule Postgrex.Protocol do
   defp copied(%{connection_id: connection_id}) do
     %Postgrex.Result{
       command: :copy_stream,
-      num_rows: :copy_stream,
+      num_rows: nil,
       rows: nil,
       columns: nil,
       connection_id: connection_id
@@ -3054,13 +3194,18 @@ defmodule Postgrex.Protocol do
   end
 
   defp error_ready(s, status, %Postgrex.Error{} = err, buffer) do
+    %{connection_id: connection_id} = s
+
     case recv_ready(s, status, buffer) do
       {:ok, s} ->
-        %{connection_id: connection_id} = s
         {:error, %{err | connection_id: connection_id}, s}
 
       {:disconnect, _, _} = disconnect ->
-        disconnect
+        if err.postgres.severity in ["FATAL", "PANIC"] do
+          {:disconnect, %{err | connection_id: connection_id}, %{s | buffer: buffer}}
+        else
+          disconnect
+        end
     end
   end
 
@@ -3119,6 +3264,19 @@ defmodule Postgrex.Protocol do
       num_rows: nrows || 0,
       rows: rows,
       columns: cols,
+      connection_id: connection_id,
+      messages: messages
+    }
+
+    {result, %{s | messages: []}}
+  end
+
+  defp done_empty(%{connection_id: connection_id, messages: messages} = s) do
+    result = %Postgrex.Result{
+      command: nil,
+      num_rows: 0,
+      rows: nil,
+      columns: nil,
       connection_id: connection_id,
       messages: messages
     }
@@ -3303,7 +3461,7 @@ defmodule Postgrex.Protocol do
     size = size - 4
 
     case rest do
-      <<body::binary(size), rest::binary>> ->
+      <<body::binary(^size), rest::binary>> ->
         {:ok, parse(body, type, size), rest}
 
       _ ->
@@ -3415,7 +3573,13 @@ defmodule Postgrex.Protocol do
   end
 
   defp conn_error(mod, action, reason) when reason in @nonposix_errors do
-    conn_error("#{mod} #{action}: #{reason}")
+    msg = "#{mod} #{action}: #{reason}"
+
+    if reason == :closed do
+      conn_error(msg, :closed)
+    else
+      conn_error(msg)
+    end
   end
 
   defp conn_error(:tcp, action, reason) do
@@ -3426,6 +3590,10 @@ defmodule Postgrex.Protocol do
   defp conn_error(:ssl, action, reason) do
     formatted_reason = :ssl.format_error(reason)
     conn_error("ssl #{action}: #{formatted_reason} - #{inspect(reason)}")
+  end
+
+  defp conn_error(message, reason) do
+    DBConnection.ConnectionError.exception(message: message, reason: reason)
   end
 
   defp conn_error(message) do
@@ -3439,6 +3607,16 @@ defmodule Postgrex.Protocol do
   defp disconnect(s, %RuntimeError{} = err, buffer) do
     {:disconnect, err, %{s | buffer: buffer}}
   end
+
+  # This function is used in two ways:
+  #
+  # * When we know the operation is fully retriable, we invoke it at the top
+  # * When only part is retriable (such as bind in execute or begin in a transaction),
+  #   we invoke it at the specific instructions
+  defp handle_disconnect_retry({:disconnect, %{reason: :closed} = err, s}),
+    do: {:disconnect_and_retry, err, s}
+
+  defp handle_disconnect_retry(other), do: other
 
   defp sync_recv(s, status, buffer) do
     %{postgres: postgres, transactions: transactions} = s

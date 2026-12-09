@@ -10,59 +10,72 @@ jobs:
   test:
     runs-on: ubuntu-22.04
 
-    services:
-      pg:
-        image: postgres:${{ matrix.pg.version }}
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-        ports:
-          - 5432:5432
-        volumes:
-          - /var/run/postgresql:/var/run/postgresql
-
     strategy:
       fail-fast: false
       matrix:
         pg:
-          - version: 9.4
-            skip_wal: skip_wal
-          - version: 9.5
-            skip_wal: skip_wal
-          - version: 9.6
-            skip_wal: skip_wal
-          - version: 10
-          - version: 11
-          - version: 12
-          - version: 13
-          - version: 14
+          - version: "9.4"
+          - version: "9.5"
+          - version: "9.6"
+          - version: "10"
+          - version: "11"
+          - version: "12"
+          - version: "13"
+          - version: "14"
+          - version: "15"
+          - version: "16"
+          - version: "17"
+          - version: "18"
 
         pair:
-          - elixir: 1.13
-            otp: 25.3
+          - elixir: "1.15"
+            otp: "25"
         include:
           - pg:
-              version: 14
+              version: "18"
             pair:
-              elixir: 1.18.1
-              otp: 27.2
+              elixir: "1.19"
+              otp: "28"
             lint: lint
     env:
       MIX_ENV: test
     steps:
-      - name: "Set PG settings"
+      - name: Start PostgreSQL
         run: |
-          docker exec ${{ job.services.pg.id }} sh -c 'echo "wal_level=logical" >> /var/lib/postgresql/data/postgresql.conf'
-          docker restart ${{ job.services.pg.id }}
-        if: ${{ matrix.pg.skip_wal }} != 'skip_wal'
+          # Server certificate for localhost signed by a throwaway CA. The CA
+          # is trusted on the runner so `ssl: true` (verify_peer) works.
+          CERTS=$RUNNER_TEMP/certs
+          mkdir -p $CERTS && cd $CERTS
+          openssl req -new -x509 -days 1 -nodes -newkey rsa:2048 \
+            -subj "/CN=Postgrex Test CA" -keyout ca.key -out ca.crt
+          openssl req -new -nodes -newkey rsa:2048 \
+            -subj "/CN=localhost" -keyout server.key -out server.csr
+          openssl x509 -req -days 1 -in server.csr -CA ca.crt -CAkey ca.key -set_serial 1 \
+            -extfile <(echo "subjectAltName=DNS:localhost,IP:127.0.0.1") -out server.crt
+          sudo cp ca.crt /usr/local/share/ca-certificates/postgrex-test-ca.crt
+          sudo update-ca-certificates
 
-      - uses: actions/checkout@v2
+          # Postgres requires the key to be owned by its user with mode 0600,
+          # so copy it into place before handing over to the image entrypoint.
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_PASSWORD=postgres \
+            -v $CERTS:/certs:ro \
+            -v /var/run/postgresql:/var/run/postgresql \
+            --entrypoint bash postgres:${{ matrix.pg.version }} \
+            -c 'install -o postgres -g postgres -m 600 /certs/server.key /tmp/server.key && exec docker-entrypoint.sh "$@"' -- \
+            postgres -c ssl=on -c ssl_cert_file=/certs/server.crt \
+              -c ssl_key_file=/tmp/server.key -c wal_level=logical
+
+          # Check over TCP: during initialization the image runs a temporary
+          # server that only listens on the unix socket.
+          for i in $(seq 1 60); do
+            docker exec pg pg_isready -h localhost -U postgres && exit 0
+            sleep 1
+          done
+          docker logs pg
+          exit 1
+
+      - uses: actions/checkout@v5
 
       - uses: erlef/setup-beam@v1
         with:

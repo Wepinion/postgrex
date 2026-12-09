@@ -2,19 +2,19 @@ defmodule Postgrex.Mixfile do
   use Mix.Project
 
   @source_url "https://github.com/elixir-ecto/postgrex"
-  @version "0.21.1"
+  @version "0.23.0"
 
   def project do
     [
       app: :postgrex,
       version: @version,
-      elixir: "~> 1.13",
+      elixir: "~> 1.15",
       deps: deps(),
       name: "Postgrex",
       description: "PostgreSQL driver for Elixir",
       docs: docs(),
       package: package(),
-      xref: [exclude: [Jason]]
+      elixirc_options: [no_warn_undefined: [Jason]]
     ]
   end
 
@@ -23,7 +23,7 @@ defmodule Postgrex.Mixfile do
     [
       extra_applications: [:logger, :crypto, :ssl],
       mod: {Postgrex.App, []},
-      env: [type_server_reap_after: 3 * 60_000, json_library: Jason]
+      env: [type_server_reap_after: 3 * 60_000, type_server_timeout: 60_000, json_library: Jason]
     ]
   end
 
@@ -32,8 +32,8 @@ defmodule Postgrex.Mixfile do
       {:ex_doc, ">= 0.0.0", only: :docs},
       {:jason, "~> 1.0", optional: true},
       {:table, "~> 0.1.0", optional: true},
-      {:decimal, "~> 1.5 or ~> 2.0"},
-      {:db_connection, "~> 2.1"}
+      {:decimal, "~> 1.5 or ~> 2.0 or ~> 3.0"},
+      {:db_connection, "~> 2.9"}
     ]
   end
 
@@ -61,6 +61,7 @@ defmodule Postgrex.Mixfile do
           Postgrex.Line,
           Postgrex.LineSegment,
           Postgrex.MACADDR,
+          Postgrex.Multirange,
           Postgrex.Path,
           Postgrex.Point,
           Postgrex.Polygon,
@@ -80,7 +81,10 @@ defmodule Postgrex.Mixfile do
     [
       maintainers: ["Eric Meadows-Jönsson", "José Valim", "Greg Rychlewski", "Wojtek Mach"],
       licenses: ["Apache-2.0"],
-      links: %{"GitHub" => @source_url}
+      links: %{
+        "GitHub" => @source_url,
+        "Changelog" => "https://hexdocs.pm/postgrex/changelog.html"
+      }
     ]
   end
 end

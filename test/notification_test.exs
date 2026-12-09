@@ -24,19 +24,51 @@ defmodule NotificationTest do
   end
 
   test "does not fail on sync connection with auto reconnect" do
-    Process.flag(:trap_exit, true)
     assert {:ok, pid} = PN.start_link(database: "nobody_knows_it", auto_reconnect: true)
     assert {:eventually, _} = PN.listen(pid, "channel")
+    assert Process.alive?(pid)
   end
 
   test "does not fail on async connection with auto reconnect" do
-    Process.flag(:trap_exit, true)
-
     assert {:ok, pid} =
              PN.start_link(database: "nobody_knows_it", auto_reconnect: true, sync_connect: false)
 
     assert {:eventually, _} = PN.listen(pid, "channel")
-    refute_receive {:EXIT, _, ^pid}, 100
+    assert Process.alive?(pid)
+  end
+
+  @tag capture_log: true
+  test "ignores idle timeout while waiting to reconnect" do
+    {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, {_, port}} = :inet.sockname(listener)
+    :ok = :gen_tcp.close(listener)
+
+    pid =
+      start_supervised!(
+        {PN,
+         hostname: "127.0.0.1",
+         port: port,
+         sync_connect: false,
+         auto_reconnect: true,
+         reconnect_backoff: 5_000,
+         idle_interval: 20}
+      )
+
+    monitor = Process.monitor(pid)
+    assert {:eventually, ref} = PN.listen(pid, "reconnect_backoff_channel")
+    assert is_reference(ref)
+
+    refute_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 100
+    assert Process.alive?(pid)
+  end
+
+  test "does not fail on unlisten while disconnected" do
+    assert {:ok, pid} =
+             PN.start_link(database: "nobody_knows_it", auto_reconnect: true, sync_connect: false)
+
+    assert {:eventually, ref} = PN.listen(pid, "channel")
+    assert :ok = PN.unlisten(pid, ref)
+    assert Process.alive?(pid)
   end
 
   test "listening", context do
@@ -66,6 +98,31 @@ defmodule NotificationTest do
     assert {:ok, %Postgrex.Result{command: :notify}} = P.query(context.pid, "NOTIFY channel", [])
     receiver_pid = context.pid_ps
     assert_receive {:notification, ^receiver_pid, ^ref, "channel", ""}
+  end
+
+  test "listening, notify, then receive (sql escape)", context do
+    assert {:ok, ref} = PN.listen(context.pid_ps, "quote:\"")
+
+    assert {:ok, %Postgrex.Result{command: :notify}} =
+             P.query(context.pid, "NOTIFY \"quote:\"\"\"", [])
+
+    receiver_pid = context.pid_ps
+    assert_receive {:notification, ^receiver_pid, ^ref, "quote:\"", ""}
+  end
+
+  test "listen rejects channel names containing null bytes", context do
+    assert_raise ArgumentError, ~r/null bytes/, fn ->
+      PN.listen(context.pid_ps, "bad\0channel")
+    end
+  end
+
+  test "listen rejects channel names longer than 63 bytes", context do
+    assert_raise ArgumentError, ~r/cannot exceed 63 bytes/, fn ->
+      PN.listen(context.pid_ps, String.duplicate("a", 64))
+    end
+
+    assert {:ok, _ref} = PN.listen(context.pid_ps, String.duplicate("a", 63))
+    assert {:ok, _ref} = PN.listen(context.pid_ps, String.duplicate("\"", 63))
   end
 
   test "listening, notify, then receive (using registered names)", _context do
@@ -129,6 +186,23 @@ defmodule NotificationTest do
 
       receiver_pid = context.pid_ps
       assert_receive {:notification, ^receiver_pid, ^ref, "channel", ""}
+    end
+
+    test "reconnection with dollar-quoted channel", context do
+      channel = "channel:$$"
+
+      assert {:ok, ref} = PN.listen(context.pid_ps, channel)
+
+      disconnect(context.pid_ps)
+
+      # Give the notifier a chance to re-establish the connection and listeners
+      Process.sleep(500)
+
+      assert {:ok, %Postgrex.Result{command: :notify}} =
+               P.query(context.pid, ~s(NOTIFY "channel:$$"), [])
+
+      receiver_pid = context.pid_ps
+      assert_receive {:notification, ^receiver_pid, ^ref, ^channel, ""}
     end
 
     test "reestablish multiple listeners and channels", context do
